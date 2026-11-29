@@ -1,0 +1,78 @@
+#!/usr/bin/env grease
+set -eu
+set -o pipefail
+
+script_parent=$(dirname -- "$0")
+script_directory=$(CDPATH= cd -- "$script_parent" && pwd)
+repository_directory=$(CDPATH= cd -- "$script_directory/.." && pwd)
+GREASE=$[get(ENV, 'GREASE', 'grease')]
+temporary_directory=$(mktemp -d)
+trap --add EXIT {
+  rm -f -- "$temporary_directory/icu" "$temporary_directory/request" \
+    "$temporary_directory/response" "$temporary_directory/error" "$temporary_directory/output"
+  rmdir -- "$temporary_directory"
+}
+adapter="$repository_directory/bin/housingfeed"
+
+cat > "$temporary_directory/icu" <<'MOCK_ICU'
+#!/usr/bin/env grease
+set -eu
+printf '%s\n' "$@" > $[ENV.HOUSINGFEED_TEST_REQUEST]
+cat $[ENV.HOUSINGFEED_TEST_RESPONSE]
+exit $[get(ENV, 'HOUSINGFEED_TEST_EXIT', '0')]
+MOCK_ICU
+chmod +x "$temporary_directory/icu"
+setglobal ENV.ICU = "$temporary_directory/icu"
+setglobal ENV.HOUSINGFEED_TEST_REQUEST = "$temporary_directory/request"
+setglobal ENV.HOUSINGFEED_TEST_RESPONSE = "$temporary_directory/response"
+setglobal HOUSINGFEED_TEST_REQUEST = "$temporary_directory/request"
+setglobal HOUSINGFEED_TEST_RESPONSE = "$temporary_directory/response"
+
+base='https://housingfeed.com/api/v1/sample'
+bare_url=$("$GREASE" "$adapter" url)
+test "$bare_url" = "$base"
+encoded_url=$("$GREASE" "$adapter" url country=US state=FL 'city=Talla & #2' tier=display)
+test "$encoded_url" = "$base?country=US&state=FL&city=Talla%20%26%20%232&tier=display"
+filtered_url=$("$GREASE" "$adapter" url min_lat=-90.0 max_lat=90 min_lng=-180 max_lng=180 min_beds=0 max_rent=1200.50 require_photo=true)
+test "$filtered_url" = "$base?min_lat=-90.0&max_lat=90&min_lng=-180&max_lng=180&min_beds=0&max_rent=1200.50&require_photo=true"
+test ! -e "$HOUSINGFEED_TEST_REQUEST"
+
+for invalid in 'invented=value' 'city' 'country=DE' 'city=' 'min_beds=2.5' 'min_rent=1e10' 'max_lat=91' 'min_lng=-181' 'tier=full' 'require_geo=false'; do
+  if "$GREASE" "$adapter" sample "$invalid" >"$temporary_directory/output" 2>"$temporary_directory/error"; then
+    printf 'housingfeed test: accepted invalid filter %s\n' "$invalid" >&2
+    exit 1
+  fi
+  test ! -e "$HOUSINGFEED_TEST_REQUEST"
+  test ! -s "$temporary_directory/output"
+done
+
+if "$GREASE" "$adapter" sample city=Grinnell city=Ames >"$temporary_directory/output" 2>"$temporary_directory/error"; then
+  printf 'housingfeed test: accepted a duplicate filter\n' >&2
+  exit 1
+fi
+test ! -e "$HOUSINGFEED_TEST_REQUEST"
+
+printf '%s\n\n' '{"query":{"city":"Grinnell"},"status":"complete","complete":true,"count":0,"sample":[]}' > "$HOUSINGFEED_TEST_RESPONSE"
+"$GREASE" "$adapter" sample city=Grinnell > "$temporary_directory/output"
+cmp "$temporary_directory/output" "$HOUSINGFEED_TEST_RESPONSE"
+request_method=$(head -n 1 "$HOUSINGFEED_TEST_REQUEST")
+request_url=$(tail -n 1 "$HOUSINGFEED_TEST_REQUEST")
+test "$request_method" = get
+test "$request_url" = "$base?city=Grinnell"
+
+for invalid_response in '{"code":"RATE_LIMITED"}' '{"query":{},"count":1,"sample":[]}' '<html>wrong service</html>'; do
+  printf '%s\n' "$invalid_response" > "$HOUSINGFEED_TEST_RESPONSE"
+  if "$GREASE" "$adapter" sample city=Grinnell >"$temporary_directory/output" 2>"$temporary_directory/error"; then
+    printf 'housingfeed test: accepted an invalid sample response\n' >&2
+    exit 1
+  fi
+  test ! -s "$temporary_directory/output"
+done
+
+printf '%s\n' '{"query":{},"count":0,"sample":[]}' > "$HOUSINGFEED_TEST_RESPONSE"
+result=0
+env HOUSINGFEED_TEST_EXIT=8 "$GREASE" "$adapter" sample city=Grinnell >"$temporary_directory/output" 2>"$temporary_directory/error" || result=$?
+test "$result" -eq 8
+test ! -s "$temporary_directory/output"
+
+printf 'housingfeed request and mock transport tests passed\n'
