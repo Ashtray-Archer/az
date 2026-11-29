@@ -1,0 +1,133 @@
+#!/usr/bin/env grease
+set -eu
+set -o pipefail
+
+ICU=$[get(ENV, 'ICU', 'icu')]
+sample_endpoint='https://housingfeed.com/api/v1/sample'
+
+usage() {
+  cat <<'USAGE'
+housingfeed -- documented public HousingFeed rental sample
+
+usage:
+  housingfeed url [NAME=VALUE ...]
+  housingfeed sample [NAME=VALUE ...]
+  housingfeed doctor
+
+url writes the API URL without sending it. sample sends one request and
+writes the original JSON. Each response is a preview of at most 10 listings.
+
+Canonical query names:
+  country=US|CA state=XX city=TEXT tier=display
+  min_rent=NUMBER max_rent=NUMBER min_beds=INTEGER max_beds=INTEGER
+  min_lat=NUMBER max_lat=NUMBER min_lng=NUMBER max_lng=NUMBER
+  fresh_days=INTEGER new_since_days=INTEGER sort=best
+  require_photo=true require_geo=true
+
+Set ICU to the path of the ICU command if it is outside PATH.
+USAGE
+}
+
+fail() {
+  printf 'housingfeed: %s\n' "$1" >&2
+  exit 2
+}
+
+need() {
+  command -v "$1" >/dev/null 2>&1 || {
+    printf 'housingfeed: required command not found: %s\n' "$1" >&2
+    return 127
+  }
+}
+
+validate_filter() {
+  case "$1" in
+    city) test -n "$2" ;;
+    country) test "$2" = US || test "$2" = CA ;;
+    state) case "$2" in [A-Z][A-Z]) return 0 ;; *) return 1 ;; esac ;;
+    tier) test "$2" = display ;;
+    sort) test "$2" = best ;;
+    require_photo|require_geo) test "$2" = true ;;
+    min_beds|max_beds|fresh_days|new_since_days)
+      case "$2" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac
+      ;;
+    min_rent|max_rent)
+      jq -ne --arg value "$2" '$value | test("^[0-9]+([.][0-9]+)?$")' >/dev/null
+      ;;
+    min_lat|max_lat|min_lng|max_lng)
+      case "$1" in *_lat) coordinate_limit=90 ;; *) coordinate_limit=180 ;; esac
+      jq -ne --arg value "$2" --argjson maximum "$coordinate_limit" '
+        $value | test("^-?[0-9]+([.][0-9]+)?$") and
+          (tonumber | . >= -$maximum and . <= $maximum)
+      ' >/dev/null
+      ;;
+  esac
+}
+
+request_url() {
+  need jq
+  query=''
+  var seen = {}
+  for filter in "$@"; do
+    case "$filter" in
+      *=*) filter_name=${filter%%=*}; filter_value=${filter#*=} ;;
+      *) fail "expected NAME=VALUE" ;;
+    esac
+    case "$filter_name" in
+      country|state|city|tier|min_rent|max_rent|min_beds|max_beds|min_lat|max_lat|min_lng|max_lng|fresh_days|new_since_days|sort|require_photo|require_geo) ;;
+      *) fail "unsupported sample filter: $filter_name" ;;
+    esac
+    if (filter_name in seen) {
+      fail "duplicate sample filter: $filter_name"
+    }
+    try { validate_filter "$filter_name" "$filter_value" }
+    if (_error.code !== 0) {
+      fail "invalid value for sample filter: $filter_name"
+    }
+    encoded_value=$(jq -rn --arg value "$filter_value" '$value | @uri')
+    query="${query:+$query&}$filter_name=$encoded_value"
+    setvar seen[filter_name] = true
+  done
+  printf '%s%s\n' "$sample_endpoint" "${query:+?$query}"
+}
+
+sample() {
+  url=$(request_url "$@")
+  need "$ICU"
+  sample_directory=$(mktemp -d)
+  trap --add EXIT {
+    rm -f -- "$sample_directory/response"
+    rmdir -- "$sample_directory"
+  }
+  "$ICU" get "$url" >"$sample_directory/response"
+  if ! jq -es '
+    length == 1 and
+    (.[0] | type == "object" and (.query | type == "object")
+      and (.sample | type == "array" and length <= 10)
+      and (.count == (.sample | length)))
+  ' "$sample_directory/response" >/dev/null; then
+    fail "expected a HousingFeed sample response"
+  fi
+  cat "$sample_directory/response"
+}
+
+cmd_doctor() {
+  need jq
+  need "$ICU"
+  printf 'ok\tjq\nok\t%s\ndocumentation\thttps://housingfeed.com/docs/rental-listings-search\n' "$ICU"
+}
+
+if test "$#" -eq 0; then
+  usage >&2
+  exit 2
+fi
+
+command_name=$1
+shift
+case "$command_name" in
+  url) request_url "$@" ;;
+  sample) sample "$@" ;;
+  doctor) test "$#" -eq 0 && cmd_doctor ;;
+  help|-h|--help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

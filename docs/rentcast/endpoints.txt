@@ -1,0 +1,9 @@
+# RentCast rental endpoint inventory
+# Verified 2026-11-29 against https://developers.rentcast.io/
+# OpenAPI 3.1.0, RentCast API 1.0, commit 9710a9de6a7950ccb633c2e93eaac0fcaf247a2b
+# Upstream Git blob 142b9930397f8353d8ef4baa18e2cd5a5e0d7267
+# All endpoints use X-Api-Key.
+GET https://api.rentcast.io/v1/avm/rent/long-term
+GET https://api.rentcast.io/v1/listings/rental/long-term
+GET https://api.rentcast.io/v1/listings/rental/long-term/{id}
+GET https://api.rentcast.io/v1/markets
