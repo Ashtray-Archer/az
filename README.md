@@ -37,7 +37,22 @@ grease bin/aa resolve 6722faecdb9370ad0d2e447cce370950
 or JSON tooling. On a miss, `price` asks Amazon Creators API `GetItems` only for
 `offersV2.listings.price`, writes the returned observation with atomic replacement,
 and lets the price file's own modification time carry the one-hour freshness
-window. It then appends one row to the durable price ledger. `search` does not use Creators API credentials: it fetches
+window. It then appends one row to the durable price ledger.
+
+`search` uses Amazon's [Creators SearchItems](https://affiliate-program.amazon.com/creatorsapi/docs/en-us/api-reference/operations/search-items)
+when credentials are configured. To require that interface, run
+
+```sh
+AZ_SEARCH_PROVIDER=creators AZ_SEARCH_STATUS_FILE=search.tsv grease bin/az search 'porta power hydraulic kit spreader'
+```
+
+SearchItems uses the price client's OAuth configuration and requests titles.
+AZ builds tagged links with the same logic as `link`, keeps amount and currency
+blank, and never retries a failed API call against retail HTML. Partial
+credentials fail closed. Check a candidate's ASIN and included parts against
+a separate listing or GetItems response before calling it a match.
+
+Without credentials, or with `AZ_SEARCH_PROVIDER=html`, the legacy path fetches
 Amazon's ordinary search-result page, extracts up to ten unverified ASIN
 candidates, and constructs tagged links. The keyless path does not establish
 product identity, suitability, current listing availability, price, or title;
@@ -46,6 +61,12 @@ prints `EXTRACTED_UNVERIFIED` to stderr. Zero-ASIN searches fail closed:
 `CONFIRMED_EMPTY` returns 3 only for explicit Amazon no-results content,
 `HTML_UNVERIFIED` returns 4 for unexpected markup, and `CHALLENGE` returns 5
 for an HTML robot challenge. A transport error retains curl's nonzero exit.
+`SESSION_REJECTED` requires explicit rejection text in a non-200 response.
+Other non-200 responses yield `HTTP_ERROR`. Both exit 22. `TRANSPORT_ERROR`
+means curl failed to complete the transfer. The receipt includes provider
+and search HTTP status (000 when none was received). Missing credentials
+return 2, token failures report `TOKEN_ERROR`, and invalid API results
+return 4 (`API_UNVERIFIED`).
 
 Set `AZ_SEARCH_STATUS_FILE=/some/path/search.tsv` to request an atomically
 replaced TSV receipt with status, candidate count, source URL, and explicit
@@ -107,7 +128,7 @@ AZ_PARTNER_TAG=macguyver03-20
 Environment variables can override those defaults, so a fork or another
 installation can use another tag or no tagged distribution.
 
-Creators credentials are needed for `price`, not for `link` or `search`.
+Creators credentials are needed for `price` and Creators search. `link` works offline.
 They are secrets and are never committed. Copy the example:
 
 ```sh
