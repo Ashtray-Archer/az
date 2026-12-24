@@ -3,7 +3,9 @@ set -euo pipefail
 
 ROOT=$(cd -- "$(dirname -- "$0")/.." && pwd)
 AZ="$ROOT/bin/az"
-AZ_SHELL=${AZ_SHELL:-bash}
+AZ_SHELL=${AZ_SHELL:-grease}
+unset AZ_AMAZON_CREDENTIAL_ID AZ_AMAZON_CREDENTIAL_SECRET AZ_AMAZON_CREDENTIAL_VERSION AZ_SEARCH_STATUS_FILE AZ_TOKEN_FILE
+export AZ_SEARCH_PROVIDER=auto
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
@@ -74,9 +76,15 @@ export AZ_FAKE_CALLS="$TMP/curl-calls"
 cat > "$TMP/bin/curl" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >> "$AZ_FAKE_CALLS"
+previous=
+for arg in "$@"; do
+  if test "$previous" = -o; then output=$arg; fi
+  previous=$arg
+done
 for arg in "$@"; do
   case "$arg" in
     https://mock/token)
+      if test "${AZ_FAKE_TOKEN_FAIL:-}" = yes; then exit 7; fi
       printf '%s\n' '{"access_token":"test-token","expires_in":3600}'
       exit 0
       ;;
@@ -86,12 +94,15 @@ for arg in "$@"; do
 JSON
       exit 0
       ;;
-    'https://www.amazon.com/s?k=fixture')
-      cat "$AZ_FAKE_SEARCH_HTML"
-      exit 0
+    'https://www.amazon.com/s?k=fixture'|https://mock/catalog/v1/searchItems)
+      printf '%s' "${AZ_FAKE_STATUS:-200}"
+      cat "$AZ_FAKE_SEARCH_HTML" > "$output"
+      exit "${AZ_FAKE_EXIT:-0}"
       ;;
+
     'https://www.amazon.com/s?k=small%20useful%20book')
-      cat <<'HTML'
+      printf 200
+      cat > "$output" <<'HTML'
 <html><body>
 <div data-asin="B098765432" data-component-type="s-search-result"></div>
 <div data-asin="B011111111" data-component-type="s-search-result"></div>
@@ -195,6 +206,7 @@ cat > "$AZ_FAKE_SEARCH_HTML" <<'HTML'
 <div data-component-type="s-search-result" data-asin="B000CCFXYY"></div>
 <div data-component-type="s-search-result" data-asin="B000CCFXYY"></div></div></body></html>
 HTML
+export AZ_SEARCH_PROVIDER=html
 fixture=$("$AZ_SHELL" "$AZ" search fixture)
 [[ "$fixture" == *B000PEZ1L4* && "$fixture" == *B000CCFXYY* ]] ||
   fail 'known candidate ASINs not extracted'
@@ -269,4 +281,43 @@ if grep -F B099999999 "$PRICE_FILE" >/dev/null; then
 fi
 unset AZ_FAKE_CREATOR_ASIN
 
+check_failure() {
+  local expected=$1 status=$2 http=$3
+  if "$AZ_SHELL" "$AZ" search fixture >"$TMP/out" 2>"$TMP/err"; then
+    fail "accepted $status"
+  else
+    expect_eq "$expected" "$?" "$status exit"
+  fi
+  [[ ! -s "$TMP/out" ]] || fail "leaked rows for $status"
+  grep -Fx $'status\t'"$status" "$AZ_SEARCH_STATUS_FILE" >/dev/null || fail "$status receipt"
+  grep -Fx $'http_status\t'"$http" "$AZ_SEARCH_STATUS_FILE" >/dev/null || fail "$status HTTP"
+  grep -F "http_status=$http search_status=$status" "$TMP/err" >/dev/null || fail "$status stderr"
+  if grep -Eq 'private-body|test-token|test-secret' "$TMP/err" "$AZ_SEARCH_STATUS_FILE"; then
+    fail 'leaked private data'
+  fi
+}
+
+export AZ_FAKE_STATUS=503
+printf '<title>500</title>We do not support your session or client. private-body <div data-asin="B000CCFXYY">' > "$AZ_FAKE_SEARCH_HTML"
+check_failure 22 SESSION_REJECTED 503
+export AZ_FAKE_EXIT=7 AZ_FAKE_STATUS=000
+check_failure 7 TRANSPORT_ERROR 000
+unset AZ_FAKE_EXIT
+export AZ_FAKE_STATUS=503
+printf '<title>500</title>Service unavailable private-body <div data-asin="B000CCFXYY">' > "$AZ_FAKE_SEARCH_HTML"
+check_failure 22 HTTP_ERROR 503
+export AZ_SEARCH_PROVIDER=auto
+check_failure 22 HTTP_ERROR 503
+unset AZ_FAKE_STATUS
+printf '{"searchResult":{"items":[{"asin":"B000CCFXYY"},{"asin":"bad"}]}}' > "$AZ_FAKE_SEARCH_HTML"
+check_failure 4 API_UNVERIFIED 200
+printf '{"searchResult":{"items":[{"asin":"B000CCFXYY","itemInfo":{"title":{"displayValue":"Test kit"}}},{"asin":"B000CCFXYY"}]}}' > "$AZ_FAKE_SEARCH_HTML"
+result=$(AZ_PARTNER_TAG=test-other-20 "$AZ_SHELL" "$AZ" search 'porta power hydraulic kit spreader')
+expect_eq "$expected_search_header"$'\nB000CCFXYY\t\t\thttps://www.amazon.com/dp/B000CCFXYY?tag=test-other-20\tTest kit' "$result" 'Creators candidate'
+grep -Fx $'provider\tcreators' "$AZ_SEARCH_STATUS_FILE" >/dev/null || fail 'wrong source'
+tail -1 "$AZ_FAKE_CALLS" | grep -F 'https://mock/catalog/v1/searchItems' | grep -F 'Authorization: Bearer test-token' | grep -F 'x-marketplace: www.amazon.com' | grep -F '"keywords":"porta power hydraulic kit spreader"' | grep -F '"partnerTag":"test-other-20"' >/dev/null || fail 'SearchItems request'
+export AZ_FAKE_TOKEN_FAIL=yes AZ_TOKEN_FILE="$TMP/absent-token"
+check_failure 7 TOKEN_ERROR 000
+unset AZ_AMAZON_CREDENTIAL_SECRET
+check_failure 2 CREDENTIALS_REQUIRED 000
 printf 'ok\n'
