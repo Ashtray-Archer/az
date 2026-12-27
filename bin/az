@@ -92,9 +92,9 @@ usage:
 price     returns a fresh filesystem-cached featured-offer price when present.
           Otherwise it asks Creators API only for OffersV2 price data, caches
           that observation for one hour, and appends it to the price ledger.
-search    uses Creators SearchItems when configured, otherwise legacy HTML.
-          AZ_SEARCH_PROVIDER=creators requires credentials. Use html to select
-          the legacy path. AZ_SEARCH_STATUS_FILE records status and HTTP code.
+search    extracts unverified candidates from HTML by default. For authorized
+          SearchItems access, set AZ_SEARCH_PROVIDER=creators. No fallback.
+          AZ_SEARCH_STATUS_FILE records status, provider and HTTP code.
           Results are candidates only. See README for error codes.
 observe   records an Amazon price you observed yourself. Currency defaults USD.
 record    writes a provider-neutral observation directly.
@@ -249,6 +249,8 @@ cached_token() {
 }
 
 amazon_token() {
+  # Propagate a failed OAuth transfer even inside a command substitution.
+  set -e
   need curl
   need jq
   require_amazon_credentials
@@ -260,17 +262,18 @@ amazon_token() {
   fi
 
   endpoint=$(credential_endpoint)
-  payload=$(jq -cn \
+  payload=$(printf '%s' "$AZ_AMAZON_CREDENTIAL_SECRET" | jq -Rsc \
     --arg id "$AZ_AMAZON_CREDENTIAL_ID" \
-    --arg secret "$AZ_AMAZON_CREDENTIAL_SECRET" \
-    '{grant_type:"client_credentials", client_id:$id, client_secret:$secret, scope:"creatorsapi::default"}')
+    '{grant_type:"client_credentials", client_id:$id, client_secret:., scope:"creatorsapi::default"}')
 
-  response=$(curl --fail-with-body -sS \
+  response=$(printf '%s' "$payload" | curl -q --fail-with-body -sS --max-time 30 -A 'Agent/AZ' \
     -X POST "$endpoint" \
     -H 'Content-Type: application/json' \
-    --data "$payload")
+    --data-binary '@-')
 
-  token=$(printf '%s' "$response" | jq -r '.access_token // empty')
+  token=$(printf '%s' "$response" | jq -rs '
+    if length == 1 then .[0].access_token | strings | select(test("^[^[:space:][:cntrl:]]+$"))
+    else empty end' 2>/dev/null)
   expires_in=$(printf '%s' "$response" | jq -r '.expires_in // 3600')
 
   if test -z "$token"; then
@@ -467,9 +470,8 @@ write_search_status() {
   search_status=$1
   search_count=$2
   search_source=$3
-  printf 'az: provider=%s http_status=%s ' "$provider" "$http_status" >&2
-  printf 'search_status=%s asin_count=%s (identity, price, and availability unverified)\n' \
-    "$search_status" "$search_count" >&2
+  printf 'az: search_status=%s asin_count=%s provider=%s http_status=%s (identity, price, and availability unverified)\n' \
+    "$search_status" "$search_count" "$provider" "$http_status" >&2
   if test -n "${AZ_SEARCH_STATUS_FILE:-}"; then
     status_dir=${AZ_SEARCH_STATUS_FILE%/*}
     if test "$status_dir" = "$AZ_SEARCH_STATUS_FILE"; then status_dir=.; fi
@@ -492,18 +494,28 @@ write_search_status() {
 }
 
 creators_results() {
-  # Validate the complete response before emitting any rows.
-  if jq -ser '
+  # Validate the entire response before emitting any rows. Keep the API link
+  # intact, including attribution parameters beyond the configured tag.
+  if jq -ser --arg market "$AZ_MARKETPLACE" --arg tag "$AZ_PARTNER_TAG" '
+    def valid_link:
+      .asin as $asin | .detailPageURL |
+      (startswith("https://" + $market + "/dp/" + $asin + "?") and
+       (test("[[:space:][:cntrl:]#\\\\]") | not) and
+       (split("?")[1:] | join("?") | split("&") |
+        all(.[]; (split("=")[0] | contains("%") | not)) and
+        map(select(startswith("tag="))) == ["tag=" + $tag]));
     if length != 1 then error("response") else .[0] end
-    | if (.errors // [] | length) != 0 then error("provider") else .searchResult end
+    | if .errors != null and .errors != [] then error("provider") else .searchResult end
     | if (.items | type) != "array" then error("items")
       elif .items == [] and .totalResultCount == 0 then "EMPTY"
-      elif (.items | length) == 0 or .totalResultCount == 0 then error("count")
+      elif .items == [] or (.totalResultCount != null and
+           ((.totalResultCount | type) != "number" or .totalResultCount < (.items | length)))
+        then error("count")
       else .items[] |
-        if (.asin | test("^[A-Z0-9]{10}$") and length == 10)
-        then [.asin, (.itemInfo.title.displayValue // "" | strings)] |
-          if length == 2 then @tsv else error("title") end
-        else error("asin") end
+        if (.asin | test("^[A-Z0-9]{10}$") and length == 10) and valid_link
+        then [.asin, "", "", .detailPageURL, (.itemInfo.title.displayValue // "" | strings)] |
+          if length == 5 then @tsv else error("title") end
+        else error("candidate") end
       end' "$response_file" 2>/dev/null > "$search_tmp/rows"; then
     rows=$(cat "$search_tmp/rows")
     if test "$rows" = EMPTY; then
@@ -518,10 +530,38 @@ creators_results() {
   search_count=$(printf '%s\n' "$candidates" | awk 'END {print NR}')
   write_search_status EXTRACTED_UNVERIFIED "$search_count" "$search_url"
   printf 'asin\tamount\tcurrency\tbuy_url\ttitle\n'
-  printf '%s\n' "$candidates" |
-    while IFS="$TAB" read -r asin title; do
-      printf '%s\t\t\t%s\t%s\n' "$asin" "$(amazon_link "$asin")" "$title"
-    done
+  printf '%s\n' "$candidates"
+}
+
+# Check rejection and challenge evidence before looking at any product IDs.
+# Keep the search container separate from scripts and surrounding page text.
+html_search_status() {
+  awk -v code="$http_status" '
+    BEGIN { RS = "<" }
+    {
+      part = tolower($0)
+      gsub(/[[:space:]]+/, " ", part)
+      tag = part
+      sub(/>.*/, "", tag)
+      sub(/^[^>]*> */, "", part)
+      if (tag ~ /^(script|style|!--)( |$)/) next
+      if (code >= 400 && part ~ /(^| )we do not support your session or client([. ]|$)/) rejected = 1
+      if (tag ~ /validatecaptcha/ || part ~ /robot check|enter the characters you see below|type the characters you see in this image/) challenge = 1
+
+      element = tag
+      sub(/ .*/, "", element)
+      if (!depth && tag ~ / id="search"( |$)/) container = element
+      if (depth && element == "/" container) depth--
+      else if (container && element == container) depth++
+      if (!depth) container = ""
+      if (depth && (tag ~ /[ "]+s-no-results[ "]/ ||
+          part ~ /^(no results for|0 results for)( |$)|did not match any products/)) empty = 1
+    }
+    END {
+      if (rejected) print "SESSION_REJECTED"
+      else if (challenge) print "CHALLENGE"
+      else if (empty) print "CONFIRMED_EMPTY"
+    }' "$response_file"
 }
 
 cleanup_search() {
@@ -556,14 +596,8 @@ cmd_search() {
   else
     trap 'cleanup_search' EXIT
   fi
-  provider=${AZ_SEARCH_PROVIDER:-auto}
+  provider=${AZ_SEARCH_PROVIDER:-html}
   http_status=000
-  if test "$provider" = auto; then
-    provider=html
-    if test -n "$AZ_AMAZON_CREDENTIAL_ID$AZ_AMAZON_CREDENTIAL_SECRET$AZ_AMAZON_CREDENTIAL_VERSION"; then
-      provider=creators
-    fi
-  fi
   case "$provider" in
     creators)
       search_url="$AZ_CREATORS_API_BASE/catalog/v1/searchItems"
@@ -578,30 +612,57 @@ cmd_search() {
       body=$(jq -cn --arg query "$query" --arg tag "$AZ_PARTNER_TAG" \
         --arg market "$AZ_MARKETPLACE" \
         '{keywords:$query, partnerTag:$tag, marketplace:$market, resources:["itemInfo.title"]}')
-      set -- -H "Authorization: Bearer $token" -H "x-marketplace: $AZ_MARKETPLACE" \
+      printf 'Authorization: Bearer %s\n' "$token" > "$search_tmp/auth"
+      set -- -H "@$search_tmp/auth" -H "x-marketplace: $AZ_MARKETPLACE" \
         -H 'Content-Type: application/json' --data "$body" ;;
     html)
       search_url=$(amazon_search_url "$query")
-      set -- -L -A 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/130.0 Mobile Safari/537.36' \
-        -H 'Accept-Language: en-US,en;q=0.9' ;;
-    *) printf 'az: expected AZ_SEARCH_PROVIDER=auto, creators or html\n' >&2; return 2 ;;
+      set -- -L -H 'Accept-Language: en-US,en;q=0.9' ;;
+    *) printf 'az: expected AZ_SEARCH_PROVIDER=creators or html\n' >&2; return 2 ;;
   esac
 
-  if curl -q -sS --max-time 30 -o "$response_file" -w '%{http_code}' "$@" "$search_url" > "$search_tmp/code"; then
-    http_status=$(cat "$search_tmp/code")
-  else
-    transport_status=$?
-    http_status=$(cat "$search_tmp/code")
-    http_status=${http_status:-000}
-    write_search_status TRANSPORT_ERROR 0 "$search_url"
-    return "$transport_status"
+  # Keep the final HTTP code separate from both the body and the curl exit.
+  # With --fail-with-body, exit 22 still carries an HTTP error document.
+  curl_exit=0
+  curl -q --fail-with-body -sS --max-time 30 -A 'Agent/AZ' \
+      -o "$response_file" -w '%{http_code}' "$@" "$search_url" > "$search_tmp/code" || curl_exit=$?
+  http_status=$(cat "$search_tmp/code")
+  case "$http_status" in
+    [1-5][0-9][0-9]) ;;
+    *) http_status=000 ;;
+  esac
+  case "$curl_exit:$http_status" in
+    0:000) write_search_status TRANSPORT_ERROR 0 "$search_url"; return 1 ;;
+    0:*|22:[45]??) ;;
+    *)
+      write_search_status TRANSPORT_ERROR 0 "$search_url"
+      return "$curl_exit" ;;
+  esac
+
+  page_status=
+  if test "$provider" = html && test -s "$response_file"; then
+    page_status=$(html_search_status)
   fi
-  if test "$http_status" != 200 && grep -Fiq 'we do not support your session or client' "$response_file"; then
-    printf 'az: Amazon does not support this session or client\n' >&2
-    write_search_status SESSION_REJECTED 0 "$search_url"
-    return 22
-  fi
+  case "$page_status" in
+    SESSION_REJECTED)
+      printf 'az: Amazon rejected this session or client (HTTP %s)\n' "$http_status" >&2
+      write_search_status SESSION_REJECTED 0 "$search_url"
+      return 22 ;;
+    CHALLENGE)
+      write_search_status CHALLENGE 0 "$search_url"
+      if test "$http_status" = 200; then return 5; fi
+      return 22 ;;
+  esac
   if test "$http_status" != 200; then
+    # Only the documented SearchItems resource miss represents zero matches.
+    if test "$provider" = creators && test "$http_status" = 404 &&
+       jq -se 'length == 1 and (.[0] | .resourceType == "SearchResult" and
+          (.__type == "com.amazon.creators#ResourceNotFoundException" or
+           .type == "ResourceNotFoundException") and .searchResult == null)' \
+          "$response_file" >/dev/null 2>&1; then
+      write_search_status CONFIRMED_EMPTY 0 "$search_url"
+      return 3
+    fi
     write_search_status HTTP_ERROR 0 "$search_url"
     return 22
   fi
@@ -609,50 +670,31 @@ cmd_search() {
     creators_results
     return
   fi
-  html=$(cat "$response_file")
 
-  # Amazon sometimes returns HTTP 200 with a robot challenge. Do not parse
-  # its incidental ASIN-like strings as products.
-  challenge_count=$(printf '%s' "$html" | awk '
-    { line = tolower($0)
-      if (line ~ /validatecaptcha|robot check|enter the characters you see below|type the characters you see in this image/) found++ }
-    END { print found+0 }')
-  if test "$challenge_count" -gt 0; then
-    write_search_status CHALLENGE 0 "$search_url"
-    return 5
+  printf 'asin\tamount\tcurrency\tbuy_url\ttitle\n'
+  if test "$page_status" = CONFIRMED_EMPTY; then
+    write_search_status CONFIRMED_EMPTY 0 "$search_url"
+    return 3
   fi
 
   asins=$(
-    printf '%s' "$html" |
-      awk '
-        {
-          rest = $0
-          while (match(rest, /data-asin="[[:alnum:]]{10}"/)) {
-            asin = substr(rest, RSTART + 11, 10)
-            asin = toupper(asin)
-            if (!seen[asin]++ && count < 10) {
-              print asin
-              count += 1
-            }
-            rest = substr(rest, RSTART + RLENGTH)
+    awk '
+      {
+        rest = $0
+        while (match(rest, /data-asin="[[:alnum:]]{10}"/)) {
+          asin = substr(rest, RSTART + 11, 10)
+          asin = toupper(asin)
+          if (!seen[asin]++ && count < 10) {
+            print asin
+            count += 1
           }
+          rest = substr(rest, RSTART + RLENGTH)
         }
-      '
+      }
+    ' "$response_file"
   )
 
-  printf 'asin\tamount\tcurrency\tbuy_url\ttitle\n'
   if test -z "$asins"; then
-    # Only an explicit no-results message in an Amazon search container can
-    # distinguish an empty match from arbitrary HTML/parser drift.
-    explicit_empty=$(printf '%s' "$html" | awk '
-      { line = tolower($0)
-        if (index(line, "id=\"search\"") > 0) container = 1
-        if (line ~ /no results for|0 results for|did not match any products|s-no-results/) empty = 1 }
-      END { print (container && empty) ? 1 : 0 }')
-    if test "$explicit_empty" -eq 1; then
-      write_search_status CONFIRMED_EMPTY 0 "$search_url"
-      return 3
-    fi
     write_search_status HTML_UNVERIFIED 0 "$search_url"
     return 4
   fi
