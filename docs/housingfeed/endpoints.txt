@@ -1,0 +1,7 @@
+# HousingFeed HTTP endpoint inventory
+# Verified 2026-11-29 against https://housingfeed.com/docs
+
+GET https://housingfeed.com/api/v1/sample
+GET https://housingfeed.com/api/v1/feed/status
+GET https://housingfeed.com/api/v1/feed/listings
+GET https://housingfeed.com/api/v1/feed/changes

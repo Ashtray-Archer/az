@@ -10,6 +10,9 @@ index later.
 The scripts target Grease and use the `grease` entry point. Consumers should
 not invoke the inherited implementation runtime directly.
 
+The [long-term rental API inventory](docs/rentals/README.md) covers
+individual offers, licensed feeds, and market-level rent data.
+
 ## Today
 
 ```sh
