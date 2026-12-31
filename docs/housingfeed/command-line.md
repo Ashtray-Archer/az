@@ -17,3 +17,20 @@ The Grease test uses a fake ICU command and covers percent encoding, duplicate f
 
 The November 29 [public acquisition receipt](evidence.md) distinguishes
 the validated research sample from the default ICU transport's failed run.
+
+### Reading preview counts
+
+The adapter reports counts on stderr. For example, the synthetic test reports
+`provider_total=157 preview=10 usable=7 unresolved=3`. A missing provider total
+is unknown. The preview count is the actual array length. A usable observation
+has a unique listing ID, country, state and city matching the requested geography,
+coordinates inside any requested bounds, and positive rent with a currency and
+an explicit weekly or monthly basis. This is a local evidence threshold.
+It makes no inference about fees or rent per person.
+
+Rows with withheld prices, unclear periods or incomplete geography remain in
+the original JSON when at least one row qualifies. An entirely unresolved
+nonempty response fails with counts on stderr. Invalid members and duplicate
+IDs fail the whole response. A zero-row preview is still readable as an empty
+response and supplies no usable listing. The fixture exercises synthetic fields
+only. See the acquisition receipt for the separate transport limitations.

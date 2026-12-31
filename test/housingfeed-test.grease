@@ -60,6 +60,25 @@ request_url=$(tail -n 1 "$HOUSINGFEED_TEST_REQUEST")
 test "$request_method" = get
 test "$request_url" = "$base?city=Grinnell"
 
+# Synthetic records only. The provider total can exceed the preview cap.
+jq -n '{
+  query:{city:"Grinnell"}, count:10, total:157,
+  sample:[range(10) | {listing_id:("fixture-" + tostring), country:"US",
+    state:"IA", city:"Grinnell", currency:"USD", rent_min:950, price_basis:"monthly"}]
+} | .sample[0].rent_min = null | .sample[1].city = "Ames" | .sample[2].price_basis = null' > "$HOUSINGFEED_TEST_RESPONSE"
+"$GREASE" "$adapter" sample city=Grinnell state=IA >"$temporary_directory/output" 2>"$temporary_directory/error"
+cmp "$temporary_directory/output" "$HOUSINGFEED_TEST_RESPONSE"
+grep -Fx 'provider_total=157 preview=10 usable=7 unresolved=3' "$temporary_directory/error"
+
+for member in 'null' '"string"' '{}' '{"id":"fixture-1","country":"US","city":"Ames","state":"IA","rent":900,"currency":"USD","price_basis":"monthly"}' '{"id":"fixture-2","city":"Grinnell","country":"US","state":"IA","rent":950,"currency":"USD"}'; do
+  printf '{"query":{"city":"Grinnell"},"count":1,"sample":[%s]}\n' "$member" > "$HOUSINGFEED_TEST_RESPONSE"
+  if "$GREASE" "$adapter" sample city=Grinnell >"$temporary_directory/output" 2>"$temporary_directory/error"; then
+    printf 'housingfeed test: accepted a sample without a usable listing\n' >&2
+    exit 1
+  fi
+  test ! -s "$temporary_directory/output"
+done
+
 for invalid_response in '{"code":"RATE_LIMITED"}' '{"query":{},"count":1,"sample":[]}' '<html>wrong service</html>'; do
   printf '%s\n' "$invalid_response" > "$HOUSINGFEED_TEST_RESPONSE"
   if "$GREASE" "$adapter" sample city=Grinnell >"$temporary_directory/output" 2>"$temporary_directory/error"; then

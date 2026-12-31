@@ -100,13 +100,51 @@ sample() {
     rmdir -- "$sample_directory"
   }
   "$ICU" get "$url" >"$sample_directory/response"
-  if ! jq -es '
-    length == 1 and
-    (.[0] | type == "object" and (.query | type == "object")
-      and (.sample | type == "array" and length <= 10)
-      and (.count == (.sample | length)))
-  ' "$sample_directory/response" >/dev/null; then
-    fail "expected a HousingFeed sample response"
+  if ! jq -ers --args '
+    def present: type == "string" and test("\\S");
+    def positive: type == "number" and isfinite and . > 0;
+    def identity:
+      (.listing_id // .source_listing_id // .id) as $id |
+      if ($id | present) or ($id | positive and floor == .) then $id
+      else error("missing listing identity") end;
+    def geography($q):
+      (.city | present) and (.state | present) and
+      (.city | ascii_downcase | contains(($q.city // "") | ascii_downcase)) and
+      ($q.state == null or .state == $q.state) and
+      (.country == ($q.country // "US")) and
+      (if $q.min_lat != null or $q.max_lat != null then
+         ((.latitude // .lat) | type == "number" and
+          . >= (($q.min_lat // -90) | tonumber) and . <= (($q.max_lat // 90) | tonumber))
+       else true end) and
+      (if $q.min_lng != null or $q.max_lng != null then
+         ((.longitude // .lng) | type == "number" and
+          . >= (($q.min_lng // -180) | tonumber) and . <= (($q.max_lng // 180) | tonumber))
+       else true end);
+    def priced:
+      (.rent_min // .rent // .price) as $low |
+      (.rent_max // $low) as $high |
+      ($low | positive) and ($high | positive) and $high >= $low and
+      (.currency == "USD" or .currency == "CAD") and
+      ((.rent_period // .price_basis) |
+        present and test("^(monthly|month|per_month|weekly|week|per_week)$"; "i"));
+    def listing($q):
+      if type != "object" then error("invalid preview member")
+      else {id: identity, usable: (geography($q) and priced)} end;
+    ($ARGS.positional | map(capture("^(?<key>[^=]+)=(?<value>.*)$"; "s")) | from_entries) as $requested |
+    if length != 1 then error("expected one response") else .[0] end |
+    if type != "object" or (.query | type != "object") or
+       (.sample | type != "array" or length > 10) or .count != (.sample | length)
+    then error("invalid preview envelope") else . end |
+    (.total // .total_count) as $total |
+    if $total != null and ($total | type != "number" or floor != . or . < 0)
+    then error("invalid provider total") else . end |
+    (.sample | map(listing($requested))) as $rows |
+    if ($rows | unique_by(.id) | length) != .count then error("duplicate identity") else . end |
+    ($rows | map(select(.usable)) | length) as $usable |
+    "provider_total=\($total // "unknown") preview=\(.count) usable=\($usable) unresolved=\(.count - $usable)",
+    (if .count > 0 and $usable == 0 then false else empty end)
+  ' -- "$@" < "$sample_directory/response" >&2; then
+    fail "invalid HousingFeed preview or no usable listing"
   fi
   cat "$sample_directory/response"
 }
