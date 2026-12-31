@@ -27,6 +27,8 @@ AZ_PRICE_CACHE_DIR=$[get(ENV, "AZ_PRICE_CACHE_DIR") if get(ENV, "AZ_PRICE_CACHE_
 AZ_PRICE_FRESH_MINUTES=$[get(ENV, "AZ_PRICE_FRESH_MINUTES") if get(ENV, "AZ_PRICE_FRESH_MINUTES") !== null else ""]
 AZ_MARKETPLACE=$[get(ENV, "AZ_MARKETPLACE") if get(ENV, "AZ_MARKETPLACE") !== null else ""]
 AZ_PARTNER_TAG=$[get(ENV, "AZ_PARTNER_TAG") if get(ENV, "AZ_PARTNER_TAG") !== null else ""]
+AZ_SEARCH_PROVIDER=$[get(ENV, "AZ_SEARCH_PROVIDER") if get(ENV, "AZ_SEARCH_PROVIDER") !== null else ""]
+AZ_SEARCH_STATUS_FILE=$[get(ENV, "AZ_SEARCH_STATUS_FILE") if get(ENV, "AZ_SEARCH_STATUS_FILE") !== null else ""]
 AZ_CREATORS_API_BASE=$[get(ENV, "AZ_CREATORS_API_BASE") if get(ENV, "AZ_CREATORS_API_BASE") !== null else ""]
 AZ_AMAZON_CREDENTIAL_ID=$[get(ENV, "AZ_AMAZON_CREDENTIAL_ID") if get(ENV, "AZ_AMAZON_CREDENTIAL_ID") !== null else ""]
 AZ_AMAZON_CREDENTIAL_SECRET=$[get(ENV, "AZ_AMAZON_CREDENTIAL_SECRET") if get(ENV, "AZ_AMAZON_CREDENTIAL_SECRET") !== null else ""]
@@ -43,12 +45,14 @@ SCRIPT_DIR=$(CDPATH= cd -- "$script_parent" && pwd)
 REPO_DIR=${SCRIPT_DIR%/*}
 
 # Public defaults live with the program and are safe to publish.
+# Preserve an explicitly selected Associates tag across the sourced defaults.
+partner_tag_override=${AZ_PARTNER_TAG:-}
 if test -f "$REPO_DIR/config/amazon-public"; then
   . "$REPO_DIR/config/amazon-public"
 fi
 
 AZ_MARKETPLACE=${AZ_MARKETPLACE:-www.amazon.com}
-AZ_PARTNER_TAG=${AZ_PARTNER_TAG:-macguyver03-20}
+AZ_PARTNER_TAG=${partner_tag_override:-${AZ_PARTNER_TAG:-macguyver03-20}}
 AZ_CREATORS_API_BASE=${AZ_CREATORS_API_BASE:-https://creatorsapi.amazon}
 
 CONFIG_HOME=${XDG_CONFIG_HOME:-"$HOME/.config"}
@@ -88,8 +92,10 @@ usage:
 price     returns a fresh filesystem-cached featured-offer price when present.
           Otherwise it asks Creators API only for OffersV2 price data, caches
           that observation for one hour, and appends it to the price ledger.
-search    uses Amazon's ordinary search page, extracts up to ten product ASINs,
-          and prints ordinary tagged affiliate links. No API key is required.
+search    extracts unverified candidates from HTML by default. For authorized
+          SearchItems access, set AZ_SEARCH_PROVIDER=creators. No fallback.
+          AZ_SEARCH_STATUS_FILE records status, provider and HTTP code.
+          Results are candidates only. See README for error codes.
 observe   records an Amazon price you observed yourself. Currency defaults USD.
 record    writes a provider-neutral observation directly.
 
@@ -121,6 +127,16 @@ extract_asin() {
       ;;
   esac
 
+  # A non-Amazon URL is not proof of an Amazon product identity.
+  case "$input" in
+    https://*|http://*) ;;
+    *) printf 'az: malformed Amazon URL or ASIN: %s\n' "$input" >&2; return 2 ;;
+  esac
+  url_host=$(printf '%s\n' "$input" | sed -nE 's#^https?://([^/]+)/.*$#\1#p')
+  if test "$url_host" != "$AZ_MARKETPLACE"; then
+    printf 'az: wrong Amazon marketplace host: %s\n' "$url_host" >&2
+    return 2
+  fi
   asin=$(printf '%s\n' "$input" |
     sed -nE 's#.*(/dp/|/gp/product/)([[:alnum:]]{10})([^[:alnum:]].*)?$#\2#p' |
     head -n 1 |
@@ -149,7 +165,16 @@ history_product() {
   esac
 }
 
+validate_partner_tag() {
+  case "$AZ_PARTNER_TAG" in
+    ''|*[!A-Za-z0-9-]*)
+      printf 'az: invalid Associates tag (letters, digits, hyphen only)\n' >&2
+      return 2 ;;
+  esac
+}
+
 amazon_link() {
+  validate_partner_tag
   asin=$(extract_asin "$1")
   printf 'https://%s/dp/%s?tag=%s\n' "$AZ_MARKETPLACE" "$asin" "$AZ_PARTNER_TAG"
 }
@@ -224,6 +249,8 @@ cached_token() {
 }
 
 amazon_token() {
+  # Propagate a failed OAuth transfer even inside a command substitution.
+  set -e
   need curl
   need jq
   require_amazon_credentials
@@ -235,21 +262,22 @@ amazon_token() {
   fi
 
   endpoint=$(credential_endpoint)
-  payload=$(jq -cn \
+  payload=$(printf '%s' "$AZ_AMAZON_CREDENTIAL_SECRET" | jq -Rsc \
     --arg id "$AZ_AMAZON_CREDENTIAL_ID" \
-    --arg secret "$AZ_AMAZON_CREDENTIAL_SECRET" \
-    '{grant_type:"client_credentials", client_id:$id, client_secret:$secret, scope:"creatorsapi::default"}')
+    '{grant_type:"client_credentials", client_id:$id, client_secret:., scope:"creatorsapi::default"}')
 
-  response=$(curl --fail-with-body -sS \
+  response=$(printf '%s' "$payload" | curl -q --fail-with-body -sS --max-time 30 -A 'Agent/AZ' \
     -X POST "$endpoint" \
     -H 'Content-Type: application/json' \
-    --data "$payload")
+    --data-binary '@-')
 
-  token=$(printf '%s' "$response" | jq -r '.access_token // empty')
+  token=$(printf '%s' "$response" | jq -rs '
+    if length == 1 then .[0].access_token | strings | select(test("^[^[:space:][:cntrl:]]+$"))
+    else empty end' 2>/dev/null)
   expires_in=$(printf '%s' "$response" | jq -r '.expires_in // 3600')
 
   if test -z "$token"; then
-    printf 'az: token response had no access_token\n%s\n' "$response" >&2
+    printf 'az: token response had no access_token\n' >&2
     return 1
   fi
 
@@ -382,6 +410,7 @@ cmd_link() {
 }
 
 cmd_price() {
+  validate_partner_tag
   if ! test "$#" -eq 1; then
     usage >&2
     return 2
@@ -423,6 +452,10 @@ cmd_price() {
   IFS=$TAB read -r got_asin amount currency url <<EOF
 $row
 EOF
+  if test "$got_asin" != "$asin"; then
+    printf 'az: Creators returned mismatched ASIN for requested item\n' >&2
+    return 4
+  fi
 
   observed_at=$(date '+%Y-%m-%dT%H:%M:%S')
   record_observation "$observed_at" "$AZ_MARKETPLACE" 'creators-api' \
@@ -433,6 +466,111 @@ EOF
     "$observed_at" "$got_asin" "$amount" "$currency" "$url"
 }
 
+write_search_status() {
+  search_status=$1
+  search_count=$2
+  search_source=$3
+  printf 'az: search_status=%s asin_count=%s provider=%s http_status=%s (identity, price, and availability unverified)\n' \
+    "$search_status" "$search_count" "$provider" "$http_status" >&2
+  if test -n "${AZ_SEARCH_STATUS_FILE:-}"; then
+    status_dir=${AZ_SEARCH_STATUS_FILE%/*}
+    if test "$status_dir" = "$AZ_SEARCH_STATUS_FILE"; then status_dir=.; fi
+    mkdir -p "$status_dir"
+    need mktemp
+    status_tmp=$(mktemp "$status_dir/.az-search-status.XXXXXX")
+    {
+      printf 'field\tvalue\n'
+      printf 'status\t%s\n' "$search_status"
+      printf 'provider\t%s\n' "$provider"
+      printf 'http_status\t%s\n' "$http_status"
+      printf 'asin_count\t%s\n' "$search_count"
+      printf 'source_url\t%s\n' "$search_source"
+      printf 'product_identity\tUNVERIFIED\n'
+      printf 'price\tUNKNOWN\n'
+      printf 'availability\tUNKNOWN\n'
+    } > "$status_tmp"
+    mv -f "$status_tmp" "$AZ_SEARCH_STATUS_FILE"
+  fi
+}
+
+creators_results() {
+  # Validate the entire response before emitting any rows. Keep the API link
+  # intact, including attribution parameters beyond the configured tag.
+  if jq -ser --arg market "$AZ_MARKETPLACE" --arg tag "$AZ_PARTNER_TAG" '
+    def valid_link:
+      .asin as $asin | .detailPageURL |
+      (startswith("https://" + $market + "/dp/" + $asin + "?") and
+       (test("[[:space:][:cntrl:]#\\\\]") | not) and
+       (split("?")[1:] | join("?") | split("&") |
+        all(.[]; (split("=")[0] | contains("%") | not)) and
+        map(select(startswith("tag="))) == ["tag=" + $tag]));
+    if length != 1 then error("response") else .[0] end
+    | if .errors != null and .errors != [] then error("provider") else .searchResult end
+    | if (.items | type) != "array" then error("items")
+      elif .items == [] and .totalResultCount == 0 then "EMPTY"
+      elif .items == [] or (.totalResultCount != null and
+           ((.totalResultCount | type) != "number" or .totalResultCount < (.items | length)))
+        then error("count")
+      else .items[] |
+        if (.asin | test("^[A-Z0-9]{10}$") and length == 10) and valid_link
+        then [.asin, "", "", .detailPageURL, (.itemInfo.title.displayValue // "" | strings)] |
+          if length == 5 then @tsv else error("title") end
+        else error("candidate") end
+      end' "$response_file" 2>/dev/null > "$search_tmp/rows"; then
+    rows=$(cat "$search_tmp/rows")
+    if test "$rows" = EMPTY; then
+      write_search_status CONFIRMED_EMPTY 0 "$search_url"
+      return 3
+    fi
+  else
+    write_search_status API_UNVERIFIED 0 "$search_url"
+    return 4
+  fi
+  candidates=$(printf '%s\n' "$rows" | awk -F '\t' '!seen[$1]++ && ++n <= 10')
+  search_count=$(printf '%s\n' "$candidates" | awk 'END {print NR}')
+  write_search_status EXTRACTED_UNVERIFIED "$search_count" "$search_url"
+  printf 'asin\tamount\tcurrency\tbuy_url\ttitle\n'
+  printf '%s\n' "$candidates"
+}
+
+# Check rejection and challenge evidence before looking at any product IDs.
+# Keep the search container separate from scripts and surrounding page text.
+html_search_status() {
+  awk -v code="$http_status" '
+    BEGIN { RS = "<" }
+    {
+      part = tolower($0)
+      gsub(/[[:space:]]+/, " ", part)
+      tag = part
+      sub(/>.*/, "", tag)
+      sub(/^[^>]*> */, "", part)
+      if (tag ~ /^(script|style|!--)( |$)/) next
+      if (code >= 400 && part ~ /(^| )we do not support your session or client([. ]|$)/) rejected = 1
+      if (tag ~ /validatecaptcha/ || part ~ /robot check|enter the characters you see below|type the characters you see in this image/) challenge = 1
+
+      element = tag
+      sub(/ .*/, "", element)
+      if (!depth && tag ~ / id="search"( |$)/) container = element
+      if (depth && element == "/" container) depth--
+      else if (container && element == container) depth++
+      if (!depth) container = ""
+      if (depth && (tag ~ /[ "]+s-no-results[ "]/ ||
+          part ~ /^(no results for|0 results for)( |$)|did not match any products/)) empty = 1
+    }
+    END {
+      if (rejected) print "SESSION_REJECTED"
+      else if (challenge) print "CHALLENGE"
+      else if (empty) print "CONFIRMED_EMPTY"
+    }' "$response_file"
+}
+
+cleanup_search() {
+  rm -rf "$search_tmp"
+  if test "$token_pending" = yes; then
+    write_search_status TOKEN_ERROR 0 "$search_url"
+  fi
+}
+
 cmd_search() {
   if ! test "$#" -ge 1; then
     usage >&2
@@ -441,6 +579,7 @@ cmd_search() {
 
   need curl
   need jq
+  validate_partner_tag
 
   query=$1
   shift
@@ -448,37 +587,120 @@ cmd_search() {
     query="$query $word"
   done
 
-  search_url=$(amazon_search_url "$query")
-  html=$(curl --fail-with-body -L -sS \
-    -A 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/130.0 Mobile Safari/537.36' \
-    -H 'Accept-Language: en-US,en;q=0.9' \
-    "$search_url")
+  need mktemp
+  search_tmp=$(mktemp -d)
+  response_file="$search_tmp/body"
+  token_pending=no
+  if shopt -q simple_trap_builtin 2>/dev/null; then
+    eval 'trap --add EXIT { cleanup_search }'
+  else
+    trap 'cleanup_search' EXIT
+  fi
+  provider=${AZ_SEARCH_PROVIDER:-html}
+  http_status=000
+  case "$provider" in
+    creators)
+      search_url="$AZ_CREATORS_API_BASE/catalog/v1/searchItems"
+      if test -z "$AZ_AMAZON_CREDENTIAL_ID" || test -z "$AZ_AMAZON_CREDENTIAL_SECRET" ||
+         test -z "$AZ_AMAZON_CREDENTIAL_VERSION"; then
+        write_search_status CREDENTIALS_REQUIRED 0 "$search_url"
+        return 2
+      fi
+      token_pending=yes
+      token=$(amazon_token)
+      token_pending=no
+      body=$(jq -cn --arg query "$query" --arg tag "$AZ_PARTNER_TAG" \
+        --arg market "$AZ_MARKETPLACE" \
+        '{keywords:$query, partnerTag:$tag, marketplace:$market, resources:["itemInfo.title"]}')
+      printf 'Authorization: Bearer %s\n' "$token" > "$search_tmp/auth"
+      set -- -H "@$search_tmp/auth" -H "x-marketplace: $AZ_MARKETPLACE" \
+        -H 'Content-Type: application/json' --data "$body" ;;
+    html)
+      search_url=$(amazon_search_url "$query")
+      set -- -L -H 'Accept-Language: en-US,en;q=0.9' ;;
+    *) printf 'az: expected AZ_SEARCH_PROVIDER=creators or html\n' >&2; return 2 ;;
+  esac
 
-  asins=$(
-    printf '%s' "$html" |
-      awk '
-        {
-          rest = $0
-          while (match(rest, /data-asin="[[:alnum:]]{10}"/)) {
-            asin = substr(rest, RSTART + 11, 10)
-            asin = toupper(asin)
-            if (!seen[asin]++ && count < 10) {
-              print asin
-              count += 1
-            }
-            rest = substr(rest, RSTART + RLENGTH)
-          }
-        }
-      '
-  )
+  # Keep the final HTTP code separate from both the body and the curl exit.
+  # With --fail-with-body, exit 22 still carries an HTTP error document.
+  curl_exit=0
+  curl -q --fail-with-body -sS --max-time 30 -A 'Agent/AZ' \
+      -o "$response_file" -w '%{http_code}' "$@" "$search_url" > "$search_tmp/code" || curl_exit=$?
+  http_status=$(cat "$search_tmp/code")
+  case "$http_status" in
+    [1-5][0-9][0-9]) ;;
+    *) http_status=000 ;;
+  esac
+  case "$curl_exit:$http_status" in
+    0:000) write_search_status TRANSPORT_ERROR 0 "$search_url"; return 1 ;;
+    0:*|22:[45]??) ;;
+    *)
+      write_search_status TRANSPORT_ERROR 0 "$search_url"
+      return "$curl_exit" ;;
+  esac
+
+  page_status=
+  if test "$provider" = html && test -s "$response_file"; then
+    page_status=$(html_search_status)
+  fi
+  case "$page_status" in
+    SESSION_REJECTED)
+      printf 'az: Amazon rejected this session or client (HTTP %s)\n' "$http_status" >&2
+      write_search_status SESSION_REJECTED 0 "$search_url"
+      return 22 ;;
+    CHALLENGE)
+      write_search_status CHALLENGE 0 "$search_url"
+      if test "$http_status" = 200; then return 5; fi
+      return 22 ;;
+  esac
+  if test "$http_status" != 200; then
+    # Only the documented SearchItems resource miss represents zero matches.
+    if test "$provider" = creators && test "$http_status" = 404 &&
+       jq -se 'length == 1 and (.[0] | .resourceType == "SearchResult" and
+          (.__type == "com.amazon.creators#ResourceNotFoundException" or
+           .type == "ResourceNotFoundException") and .searchResult == null)' \
+          "$response_file" >/dev/null 2>&1; then
+      write_search_status CONFIRMED_EMPTY 0 "$search_url"
+      return 3
+    fi
+    write_search_status HTTP_ERROR 0 "$search_url"
+    return 22
+  fi
+  if test "$provider" = creators; then
+    creators_results
+    return
+  fi
 
   printf 'asin\tamount\tcurrency\tbuy_url\ttitle\n'
+  if test "$page_status" = CONFIRMED_EMPTY; then
+    write_search_status CONFIRMED_EMPTY 0 "$search_url"
+    return 3
+  fi
+
+  asins=$(
+    awk '
+      {
+        rest = $0
+        while (match(rest, /data-asin="[[:alnum:]]{10}"/)) {
+          asin = substr(rest, RSTART + 11, 10)
+          asin = toupper(asin)
+          if (!seen[asin]++ && count < 10) {
+            print asin
+            count += 1
+          }
+          rest = substr(rest, RSTART + RLENGTH)
+        }
+      }
+    ' "$response_file"
+  )
 
   if test -z "$asins"; then
-    fallback=$(amazon_affiliate_search_url "$query")
-    printf 'az: Amazon search returned no product ASINs; open %s\n' "$fallback" >&2
-    return 0
+    write_search_status HTML_UNVERIFIED 0 "$search_url"
+    return 4
   fi
+
+  search_count=$(printf '%s\n' "$asins" | awk 'NF { count++ } END { print count+0 }')
+  write_search_status EXTRACTED_UNVERIFIED "$search_count" "$search_url"
 
   printf '%s\n' "$asins" |
     while IFS= read -r asin; do
