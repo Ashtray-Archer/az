@@ -8,6 +8,25 @@ permissions:
   contents: read
 
 jobs:
+  offline-search:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Observe the real search Activity with an in-memory Termux service queue
+        working-directory: android-search
+        run: |
+          libs="$RUNNER_TEMP/observer"
+          mkdir -p "$libs/classes"
+          mvn -B -q -f test/robolectric.xml org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy-dependencies -DoutputDirectory="$libs"
+          for library in "$libs"/*.aar; do
+            unzip -p "$library" classes.jar > "$library.jar"
+          done
+          javac -proc:none -cp "$libs/*" -d "$libs/classes" src/main/java/org/isomorphisms/az/search/*.java test/OfflineSearchTest.java
+          java -Drobolectric.dependency.repo.url=https://repo.maven.apache.org/maven2 -cp "$libs/classes:$libs/*" org.junit.runner.JUnitCore org.isomorphisms.az.search.OfflineSearchTest
+
   build-unsigned-apk:
     runs-on: ubuntu-24.04
     steps:
