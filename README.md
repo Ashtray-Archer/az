@@ -13,9 +13,8 @@ not invoke the inherited implementation runtime directly.
 ## Today
 
 ```sh
-# Public affiliate links, no API credentials required.
+# Construct an affiliate link offline.
 grease bin/az link B012345678
-grease bin/az search 'K&R C programming'
 
 # Record something you saw yourself.
 grease bin/az observe B012345678 19.99
@@ -37,23 +36,75 @@ grease bin/aa resolve 6722faecdb9370ad0d2e447cce370950
 or JSON tooling. On a miss, `price` asks Amazon Creators API `GetItems` only for
 `offersV2.listings.price`, writes the returned observation with atomic replacement,
 and lets the price file's own modification time carry the one-hour freshness
-window. It then appends one row to the durable price ledger. `search` does not use Creators API credentials: it fetches
-Amazon's ordinary search-result page, extracts up to ten unverified ASIN
-candidates, and constructs tagged links. The keyless path does not establish
-product identity, suitability, current listing availability, price, or title;
-those TSV metadata fields remain blank. Each successful search with candidates
-prints `EXTRACTED_UNVERIFIED` to stderr. Zero-ASIN searches fail closed:
-`CONFIRMED_EMPTY` returns 3 only for explicit Amazon no-results content,
-`HTML_UNVERIFIED` returns 4 for unexpected markup, and `CHALLENGE` returns 5
-for an HTML robot challenge. A transport error retains curl's nonzero exit.
+window. It then appends one row to the durable price ledger.
 
-Set `AZ_SEARCH_STATUS_FILE=/some/path/search.tsv` to request an atomically
-replaced TSV receipt with status, candidate count, source URL, and explicit
-`UNVERIFIED` identity / `UNKNOWN` price and availability. The existing
-five-column result TSV remains backward-compatible. The status file is
-diagnostic evidence, **not** proof that Amazon supplied a genuine product or
-price. In particular, `az link ASIN` generates an affiliate URL without
-contacting Amazon. A syntactically valid ASIN never establishes compatibility.
+`az search` returns up to ten distinct candidates as five TSV columns
+(`asin`, `amount`, `currency`, `buy_url`, `title`). Neither provider checks
+price, availability or suitability. Amount and currency stay blank. The
+default HTML path constructs tagged links like `az link` and leaves the
+title blank. Configuring credentials for `price` does not switch providers.
+
+### Search diagnostics
+
+stderr reports the status, candidate count, provider and final search HTTP
+code. `000` means no search HTTP status was available. Set
+`AZ_SEARCH_STATUS_FILE` to atomically replace a two-column TSV with these
+fields, source URL, `product_identity=UNVERIFIED`, `price=UNKNOWN` and
+`availability=UNKNOWN`. It can contain the encoded search query. No
+failure emits product rows. The legacy HTML empty and unknown cases keep
+the TSV header.
+
+| Status | Exit | Evidence |
+| --- | --- | --- |
+| EXTRACTED_UNVERIFIED | 0 | At least one candidate |
+| SESSION_REJECTED | 22 | HTTP error with Amazon's explicit session or client refusal |
+| HTTP_ERROR | 22 | Other unexpected HTTP status, including a generic 503 |
+| TRANSPORT_ERROR | curl failure | Transfer failed or was incomplete, even if some content arrived |
+| CHALLENGE | 5 on HTTP 200, otherwise 22 | Robot check or CAPTCHA |
+| CONFIRMED_EMPTY | 3 | Explicit empty HTML results, a zero-count empty API list or a SearchResult resource miss |
+| HTML_UNVERIFIED / API_UNVERIFIED | 4 | Unrecognized HTML or incomplete, contradictory or invalid API data |
+| CREDENTIALS_REQUIRED | 2 | Missing Creators configuration |
+| TOKEN_ERROR | nonzero | Authentication failed before SearchItems |
+
+The [December 24 incident](https://github.com/Ashtray-Archer/az/issues/33)
+involved two completed HTTP 503 responses. The test recreates the reported
+rejection sentence and misleading 500 page title with synthetic HTML.
+The status comes from the final HTTP response. AZ discards the body after
+classification. Stop on rejection or challenge. Neither provider retries
+through the other.
+
+### Authorized catalog search
+
+For an approved integration, select Amazon's [SearchItems](https://affiliate-program.amazon.com/creatorsapi/docs/en-us/api-reference/operations/search-items)
+explicitly. Use the same private OAuth configuration as `price` below.
+
+```sh
+AZ_SEARCH_PROVIDER=creators AZ_SEARCH_STATUS_FILE=search.tsv grease bin/az search 'porta power hydraulic kit spreader'
+```
+
+The [catalog request](https://affiliate-program.amazon.com/creatorsapi/docs/en-us/migrating-to-creatorsapi-from-paapi)
+posts keywords, marketplace, partner tag and `itemInfo.title` to
+`https://creatorsapi.amazon/catalog/v1/searchItems`. AZ checks the ASIN,
+marketplace and tag on each returned product URL and [retains all URL
+parameters](https://affiliate-program.amazon.com/creatorsapi/docs/en-us/concepts/api-rates).
+A missing title stays blank. The [documented search miss](https://affiliate-program.amazon.com/creatorsapi/docs/en-us/troubleshooting/processing-of-errors)
+is specific to `SearchResult`. A generic 404 does not establish an empty result.
+
+The primary owner of a fully accepted US Associates account must
+[register an application and obtain credentials](https://affiliate-program.amazon.com/creatorsapi/docs/en-us/onboarding/register-for-creators-api).
+Amazon's [eligibility and tag requirements](https://affiliate-program.amazon.com/creatorsapi/docs/en-us/troubleshooting/error-codes-and-messages)
+include 10 qualified sales in the preceding 30 days and a tag linked to
+the credential's store. Check [permitted uses](https://affiliate-program.amazon.com/help/operating/policies)
+before deployment, particularly for installable clients and mobile apps.
+`az doctor` only checks whether local settings are present.
+
+For live verification, record the AZ revision, environment, provider and
+outcome for both `porta power hydraulic kit spreader` and `porta power`.
+Check the returned ASIN against a listing that explicitly includes the
+hydraulic spreader. Keep the incident open until verified. Avoid recording
+tokens, cookies and raw responses.
+
+### Other sources
 
 `abe` asks AbeBooks Search Web Services for the cheapest delivered listing,
 including shipping to the configured destination. `abe used` adds AbeBooks'
@@ -107,7 +158,7 @@ AZ_PARTNER_TAG=macguyver03-20
 Environment variables can override those defaults, so a fork or another
 installation can use another tag or no tagged distribution.
 
-Creators credentials are needed for `price`, not for `link` or `search`.
+Creators credentials are needed for `price` and Creators search. `link` works offline.
 They are secrets and are never committed. Copy the example:
 
 ```sh
